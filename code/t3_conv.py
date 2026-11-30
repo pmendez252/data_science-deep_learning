@@ -47,15 +47,15 @@ class FitbitDailyDataset(Dataset):
 			features[:, 5:9],
 			pad_width=((0, 0), (0, 1)),
 			mode="constant",
-			constant_values=0,
+			constant_values=0
 		)
 
 		# Energy: 1 feature, padded to length 5
 		energy = np.pad(
-			features[:, 9:10],
+			features[:, 9],
 			pad_width=((0, 0), (0, 4)),
 			mode="constant",
-			constant_values=0,
+			constant_values=0
 		)
 
 		channels = [movement, activity, energy]
@@ -132,7 +132,6 @@ class Conv1DActivityClassifier(nn.Module):
 		return F.log_softmax(x, dim=1)
 	
 def evaluate(model, loader):
-	device = next(model.parameters()).device
 	criterion = nn.NLLLoss()
 
 	model.eval()
@@ -142,8 +141,6 @@ def evaluate(model, loader):
 
 	with torch.no_grad():
 		for features, targets in loader:
-			features = features.to(device)
-			targets = targets.to(device)
 
 			outputs = model(features)
 			loss = criterion(outputs, targets)
@@ -158,28 +155,23 @@ def evaluate(model, loader):
 		labels=[0, 1, 2],
 		target_names=["Sedentary", "Moderate", "Very Active"],
 		output_dict=True,
-		zero_division=0,
+		zero_division=0
 	)
 
-	conf_matrix = confusion_matrix(
-		targets_all, predictions_all, labels=[0, 1, 2]
-	)
+	conf_matrix = confusion_matrix(targets_all, predictions_all, labels=[0, 1, 2])
 
 	results = {
 		"loss": total_loss / len(targets_all),
 		"accuracy": report["accuracy"] * 100,
 		"f1": report["macro avg"]["f1-score"],
 		"report": report,
-		"conf_matrix": conf_matrix,
+		"conf_matrix": conf_matrix
 	}
 
 	return results
 
-def train(X, y, num_epochs=20, n_splits=5):
-	device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-	folds = StratifiedKFold(
-		n_splits=n_splits, shuffle=True, random_state=42
-	)
+def train(X, y, num_epochs=20, n_splits=5, random_seed=42):
+	folds = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_seed)
 
 	best_f1 = -1
 	best_state = None
@@ -190,19 +182,20 @@ def train(X, y, num_epochs=20, n_splits=5):
 
 	for fold, (train_idx, val_idx) in enumerate(folds.split(X, y), 1):
 		print(f"\n--- Fold {fold}/{n_splits} ---")
-		torch.manual_seed(42 + fold)
+		torch.manual_seed(random_seed + fold)
 
 		train_loader = DataLoader(
 			FitbitDailyDataset(X[train_idx], y.iloc[train_idx]),
 			batch_size=32,
-			shuffle=True,
+			shuffle=True
 		)
 		val_loader = DataLoader(
 			FitbitDailyDataset(X[val_idx], y.iloc[val_idx]),
 			batch_size=32,
+			shuffle=False
 		)
 
-		model = Conv1DActivityClassifier().to(device)
+		model = Conv1DActivityClassifier()
 		optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
 		criterion = nn.NLLLoss()
 
@@ -213,8 +206,6 @@ def train(X, y, num_epochs=20, n_splits=5):
 			total_loss = 0.0
 
 			for features, targets in train_loader:
-				features = features.to(device)
-				targets = targets.to(device)
 
 				optimizer.zero_grad()
 				loss = criterion(model(features), targets)
@@ -258,14 +249,14 @@ def train(X, y, num_epochs=20, n_splits=5):
 	)
 
 	# Recover the model with the best validation F1
-	model = Conv1DActivityClassifier().to(device)
+	model = Conv1DActivityClassifier()
 	model.load_state_dict(best_state)
 
 	return model, history, conf_matrix, class_report
 
 def plot_results(history, conf_matrix):
 	"""Plot training results and confusion matrix"""
-	fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15, 5))
+	_, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15, 5))
 	
 	# Plot training loss
 	ax1.plot(history['train_loss'], label='Train')
@@ -315,9 +306,8 @@ def main():
 	print(class_report)
 	plot_results(history, conf_matrix)
 
-	test_loader = DataLoader(
-		FitbitDailyDataset(X_test, y_test), batch_size=32
-	)
+	test_loader = DataLoader(FitbitDailyDataset(X_test, y_test), batch_size=32, shuffle=False)
+
 	results = evaluate(model, test_loader)
 
 	print("\n--- Final test ---")
@@ -332,7 +322,7 @@ def main():
 		annot=True,
 		fmt="d",
 		xticklabels=["Sedentary", "Moderate", "Very Active"],
-		yticklabels=["Sedentary", "Moderate", "Very Active"],
+		yticklabels=["Sedentary", "Moderate", "Very Active"]
 	)
 	plt.title("Test Confusion Matrix")
 	plt.xlabel("Predicted")
