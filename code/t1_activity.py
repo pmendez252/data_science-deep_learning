@@ -1,4 +1,5 @@
 from copy import deepcopy
+from pathlib import Path
 
 import pandas as pd
 import torch
@@ -94,7 +95,7 @@ class FitbitPredictor(nn.Module):
         return self.network(x)
 
 
-def train_predictor(X_train, y_train, X_val, y_val, epochs=300, batch_size=32, learning_rate=0.001):
+def train_predictor(X_train, y_train, X_val, y_val, epochs=300, batch_size=32, learning_rate=0.001, output_dir="."):
     """Train a daily step predictor on scaled tensors and plot training losses."""
     # Create an instance of the FitbitPredictor model
     # The input size is set to the number of features in the training data
@@ -161,7 +162,7 @@ def train_predictor(X_train, y_train, X_val, y_val, epochs=300, batch_size=32, l
             best_state = deepcopy(model.state_dict())
 
         if epoch % 10 == 0:
-            # Print the current epoch and test loss
+            # Print the current epoch and validation loss
             print(f'Epoch [{epoch}/{epochs}], Train Loss: {avg_train_loss:.4f}, Val Loss: {val_loss.item():.4f}')
 
     # Restore the best validation state before final evaluation.
@@ -175,8 +176,11 @@ def train_predictor(X_train, y_train, X_val, y_val, epochs=300, batch_size=32, l
     plt.ylabel('Loss')
     plt.title('Training and Validation Loss')
     plt.legend()
-    plt.savefig('loss_plot-task1.png')
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    plt.savefig(output_dir / 'loss_plot.png')
     plt.show()
+    plt.close()
 
     # Return the trained model
     return model
@@ -193,4 +197,4 @@ def evaluate_model(model, X_test, y_test):
 
     print(f"RMSE: {rmse.item():.2f} steps")
     print(f"MAE: {mae.item():.2f} steps")
-
+    return rmse.item(), mae.item()

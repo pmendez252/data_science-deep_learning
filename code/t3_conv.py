@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import confusion_matrix, classification_report
 from copy import deepcopy
+from pathlib import Path
 
 class FitbitDailyDataset(Dataset):
 	"""Dataset for daily Fitbit activity data"""
@@ -162,7 +163,9 @@ def evaluate(model, loader):
 		"accuracy": report["accuracy"] * 100,
 		"f1": report["macro avg"]["f1-score"],
 		"report": report,
-		"conf_matrix": conf_matrix
+		"conf_matrix": conf_matrix,
+		"targets": np.array(targets_all),
+		"predictions": np.array(predictions_all)
 	}
 
 	return results
@@ -281,7 +284,7 @@ def train(X, y, num_epochs=20, n_splits=5, random_seed=42,
 	return model, scaler, history, conf_matrix, class_report
 	
 
-def plot_results(history, conf_matrix):
+def plot_results(history, conf_matrix, output_dir="."):
 	"""Plot training results and confusion matrix"""
 	_, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15, 5))
 	
@@ -306,5 +309,8 @@ def plot_results(history, conf_matrix):
 	ax3.set_ylabel('True')
 	
 	plt.tight_layout()
-	plt.savefig('activity_train_loss_results.png')
+	output_dir = Path(output_dir)
+	output_dir.mkdir(parents=True, exist_ok=True)
+	plt.savefig(output_dir / 'activity_train_loss_results.png')
 	plt.show()
+	plt.close()

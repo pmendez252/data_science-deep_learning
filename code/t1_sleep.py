@@ -1,4 +1,5 @@
 from copy import deepcopy
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -95,7 +96,7 @@ class FitbitSleepPredictor(nn.Module):
 
 
 def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001,
-                          random_state=42):
+                          random_state=42, output_dir="."):
     """
     Train a neural network model to predict sleep duration based on Fitbit activity data.
 
@@ -105,6 +106,7 @@ def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001,
         epochs (int): Number of training epochs
         batch_size (int): Size of mini-batches for training
         random_state (int): Random seed for the data splits.
+        output_dir (str or Path): Directory for the training loss plot.
 
     Returns:
         tuple: Trained model, feature scaler, scaled test inputs and test targets.
@@ -216,7 +218,10 @@ def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001,
     plt.ylabel('Loss')
     plt.title('Training and Validation Loss')
     plt.legend()
-    plt.savefig('loss_plot.png')
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    plt.savefig(output_dir / 'loss_plot.png')
+    plt.show()
     plt.close()
 
     # Keep test data for final evaluation outside training.
@@ -233,3 +238,5 @@ def evaluate_model(model, X_test, y_test):
 
     print(f"RMSE: {rmse.item():.2f} minutes")
     print(f"MAE: {mae.item():.2f} minutes")
+
+    return rmse.item(), mae.item()

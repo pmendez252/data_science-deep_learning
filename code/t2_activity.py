@@ -1,4 +1,5 @@
 from copy import deepcopy
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -97,7 +98,7 @@ def prepare_multitable_classification_data(activity_df, mets_df, random_state=42
     mets_df = mets_df.copy()
 
     mets_df['ActivityMinute'] = pd.to_datetime(
-        mets_df['ActivityMinute']
+        mets_df['ActivityMinute'], format='%m/%d/%Y %I:%M:%S %p'
     )
 
     mets_df['ActivityDate'] = (
@@ -157,7 +158,9 @@ def prepare_multitable_classification_data(activity_df, mets_df, random_state=42
     return split_data(X, y, random_state=random_state), le
 
 
-def visualize_data(X, y, label_encoder, t=2):
+def visualize_data(X, y, label_encoder, t=2, output_dir="."):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     colors = ['red', 'green', 'blue', 'orange']
     very_active_col = 7 if t == 3 else 2
 
@@ -190,14 +193,14 @@ def visualize_data(X, y, label_encoder, t=2):
     ax_pca.set_title('Activity Classification Visualization (PCA)')
     ax_pca.legend()
 
-    fig.savefig(f'activity_visualization-task{t}.png', bbox_inches='tight')
-    fig_pca.savefig(f'activity_visualization_pca-task{t}.png', bbox_inches='tight')
+    fig.savefig(output_dir / f'activity_visualization-task{t}.png', bbox_inches='tight')
+    fig_pca.savefig(output_dir / f'activity_visualization_pca-task{t}.png', bbox_inches='tight')
 
     plt.show()
 
 
 def train_model(train_loader, val_loader, epochs=100, learning_rate=0.001,
-                input_size=3, num_classes=3, t=2):
+                input_size=3, num_classes=3, t=2, output_dir="."):
     model = ActivityClassifier(input_size=input_size, num_classes=num_classes)
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
@@ -254,8 +257,11 @@ def train_model(train_loader, val_loader, epochs=100, learning_rate=0.001,
     plt.ylabel('Loss')
     plt.title('Training and Validation Loss')
     plt.legend()
-    plt.savefig(f'loss_plot-task{t}.png')
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    plt.savefig(output_dir / f'loss_plot-task{t}.png')
     plt.show()
+    plt.close()
 
     return model
 
