@@ -1,36 +1,46 @@
+from copy import deepcopy
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
 import pandas as pd
-import numpy as np
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import train_test_split
 import matplotlib.pyplot as plt
-import os
-import argparse
 
 
 def prepare_sleep_prediction_data(activity_df, sleep_df):
     """
     Prepare features and target for sleep prediction
+    activity of day D -> minutes asleep in the night after D (the sleep that ends on D + 1)
     """
+    activity_df = activity_df.copy()
+    sleep_df = sleep_df.copy()
+
+    # Dates as real dates (in the cleaned CSVs they are text such as '2016-04-12')
+    activity_df['ActivityDate'] = pd.to_datetime(activity_df['ActivityDate'])
+    sleep_df['SleepDay'] = pd.to_datetime(sleep_df['SleepDay'])
+
+    # SleepDay is the date on which the sleep ENDS, so the night after day D has SleepDay = D + 1
+    activity_df['NextSleepDay'] = activity_df['ActivityDate'] + pd.to_timedelta(1, unit='D')
+
     # Merge activity and sleep data
-    df = activity_df.merge(sleep_df, left_on=['Id', 'ActivityDate'], right_on=['Id', 'SleepDay'], how='inner')
-    
+    df = activity_df.merge(sleep_df, left_on=['Id', 'NextSleepDay'], right_on=['Id', 'SleepDay'], how='inner')
+
     # Select features to use
     features = [
         'TotalSteps', 'TotalDistance',
         'VeryActiveDistance', 'ModeratelyActiveDistance', 'LightActiveDistance',
         'VeryActiveMinutes', 'FairlyActiveMinutes', 'LightlyActiveMinutes'
     ]
-    
+
     # Select target to predict
     target = ['TotalMinutesAsleep']
-    
+
     # Split features and target
     X = df[features].values
     y = df[target].values
-    
+
     return X, y
 
 def predict_sleep(model, scaler, features):
@@ -39,11 +49,13 @@ def predict_sleep(model, scaler, features):
     """
     # Scale features
     scaled_features = scaler.transform(features)
-    
+
     # Convert to tensor and predict
-    # TODO
-    
-    return prediction
+    model.eval()
+    with torch.no_grad():
+        inputs = torch.tensor(scaled_features, dtype=torch.float32)
+        prediction = model(inputs).numpy()
+        return prediction
 
 class FitbitSleepPredictor(nn.Module):
     def __init__(self, input_size):
@@ -59,9 +71,13 @@ class FitbitSleepPredictor(nn.Module):
         self.network = nn.Sequential(
             nn.Linear(input_size, 64),
             nn.ReLU(),
+            nn.Dropout(0.2),
             nn.Linear(64, 32),
             nn.ReLU(),
-            nn.Linear(32, 1)
+            nn.Dropout(0.2),
+            nn.Linear(32, 16),
+            nn.ReLU(),
+            nn.Linear(16, 1)
         )
         
     def forward(self, x):
@@ -78,7 +94,8 @@ class FitbitSleepPredictor(nn.Module):
         return self.network(x)
 
 
-def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001):
+def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001,
+                          random_state=42):
     """
     Train a neural network model to predict sleep duration based on Fitbit activity data.
 
@@ -87,25 +104,37 @@ def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001):
         y (numpy.ndarray): Target values (sleep duration)
         epochs (int): Number of training epochs
         batch_size (int): Size of mini-batches for training
+        random_state (int): Random seed for the data splits.
 
     Returns:
-        tuple: Trained model and feature scaler
+        tuple: Trained model, feature scaler, scaled test inputs and test targets.
     """
-    # Split the data into training and testing sets
-    # 80% for training, 20% for testing
-    # TODO
+    # Use 70% for training and reserve 30% for validation and testing.
+    X_train, X_temp, y_train, y_temp = train_test_split(
+        X, y, test_size=0.3, random_state=random_state
+    )
+    # Split the remaining data equally: 15% validation and 15% test.
+    X_val, X_test, y_val, y_test = train_test_split(
+        X_temp, y_temp, test_size=0.5, random_state=random_state
+    )
 
-    # Initialize and fit the StandardScaler to normalize the feature data
-    # TODO
+    # Initialize the feature scaler
+    scaler = StandardScaler()
 
     # Fit the scaler to the training data and transform it
-    # TODO
+    X_train = scaler.fit_transform(X_train)
     
-    # Transform the test data using the fitted scaler
-    # TODO
+    # Transform validation and test data using the training scaler
+    X_val = scaler.transform(X_val)
+    X_test = scaler.transform(X_test)
     
     # Convert numpy arrays to PyTorch tensors for use with PyTorch models
-    # TODO
+    X_train = torch.tensor(X_train, dtype=torch.float32)
+    X_val = torch.tensor(X_val, dtype=torch.float32)
+    X_test = torch.tensor(X_test, dtype=torch.float32)
+    y_train = torch.tensor(y_train, dtype=torch.float32).reshape(-1, 1)
+    y_val = torch.tensor(y_val, dtype=torch.float32).reshape(-1, 1)
+    y_test = torch.tensor(y_test, dtype=torch.float32).reshape(-1, 1)
     
     
     # Create an instance of the FitbitSleepPredictor model
@@ -113,14 +142,16 @@ def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001):
     model = FitbitSleepPredictor(input_size=X_train.shape[1])
     
     # Define the loss function (Mean Squared Error for regression tasks)
-    # TODO
+    criterion = nn.MSELoss()
     
     # Define the optimizer (Adam) with a learning rate of 0.001
-    optimizer = optim.Adam(model.parameters(), lr=0.001)
+    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
     
     # Initialize lists to store training and validation losses
     train_losses = []
     val_losses = []
+    best_val_loss = float("inf")
+    best_state = deepcopy(model.state_dict())
 
     # Training loop
     for epoch in range(epochs):
@@ -152,23 +183,31 @@ def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001):
             loss.backward()        # Compute gradients
             optimizer.step()       # Update model parameters
 
-            epoch_train_loss += loss.item()
+            epoch_train_loss += loss.item() * batch_X.size(0)
 
         # Calculate average training loss for the epoch
-        avg_train_loss = epoch_train_loss / (len(X_train) / batch_size)
+        avg_train_loss = epoch_train_loss / len(X_train)
         train_losses.append(avg_train_loss)
             
         # Validation
         model.eval()
         with torch.no_grad():
-            val_predictions = model(X_test)
-            val_loss = criterion(val_predictions, y_test)
+            val_predictions = model(X_val)
+            val_loss = criterion(val_predictions, y_val)
             val_losses.append(val_loss.item())
+
+        # Keep the model with the lowest validation MSE.
+        if val_loss.item() < best_val_loss:
+            best_val_loss = val_loss.item()
+            best_state = deepcopy(model.state_dict())
         
         if epoch % 10 == 0:                
-            # Print the current epoch and test loss
+            # Print the current epoch and validation loss
             print(f'Epoch [{epoch}/{epochs}], Train Loss: {avg_train_loss:.4f}, Val Loss: {val_loss.item():.4f}')
     
+    # Restore the best validation state before final evaluation.
+    model.load_state_dict(best_state)
+
     # Plot training and validation loss
     plt.figure(figsize=(10, 5))
     plt.plot(train_losses, label='Training Loss')
@@ -180,46 +219,17 @@ def train_sleep_predictor(X, y, epochs=300, batch_size=32, learning_rate=0.001):
     plt.savefig('loss_plot.png')
     plt.close()
 
-    # Return the trained model and the scaler for later use in predictions
-    return model, scaler
+    # Keep test data for final evaluation outside training.
+    return model, scaler, X_test, y_test
 
 def evaluate_model(model, X_test, y_test):
     model.eval()
 
-    raise RuntimeError("Not implemented")
-    # TODO
+    with torch.no_grad():
+        predictions = model(X_test)
+        mse = nn.MSELoss()(predictions, y_test)
+        mae = nn.L1Loss()(predictions, y_test)
+        rmse = torch.sqrt(mse)
 
-
-if __name__ == "__main__":
-
-  # Set up argument parser
-  parser = argparse.ArgumentParser(description='Train and evaluate a sleep prediction model')
-  parser.add_argument('--datadir', type=str, default='../archive/clean', help='Directory containing the data files')
-  parser.add_argument('--epochs', type=int, default=300, help='Number of training epochs')
-  parser.add_argument('--batch_size', type=int, default=32, help='Size of mini-batches for training')
-  parser.add_argument('--learning_rate', type=float, default=0.001, help='Learning rate for the optimizer')
-  parser.add_argument('--test_size', type=float, default=0.2, help='Proportion of data to use for testing')
-  parser.add_argument('--random_state', type=int, default=42, help='Random state for reproducibility')
-  args = parser.parse_args()
-
-# Load your data
-  activity_df = pd.read_csv(os.path.join(args.datadir, 'dailyActivity_merged.csv'))
-  sleep_df = pd.read_csv(os.path.join(args.datadir, 'sleepDay_merged.csv'))
-
-  # Prepare data
-  X, y = prepare_sleep_prediction_data(activity_df, sleep_df)
-
-  # Train model
-  model, scaler = train_sleep_predictor(X, y, epochs=args.epochs, batch_size=args.batch_size)
-
-  # Evaluate model
-  X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=args.test_size, random_state=args.random_state)
-  X_test = torch.FloatTensor(scaler.transform(X_test))
-  y_test = torch.FloatTensor(y_test)
-  evaluate_model(model, X_test, y_test)
-
-  # Make predictions
-  new_features = np.array([[10000, 8.0, 2.0, 3.0, 3.0, 30, 45, 180]])  # Example input
-  predicted_sleep = predict_sleep(model, scaler, new_features)
-  print(f"Predicted sleep duration: {predicted_sleep[0][0]:.2f} minutes")
-
+    print(f"RMSE: {rmse.item():.2f} minutes")
+    print(f"MAE: {mae.item():.2f} minutes")

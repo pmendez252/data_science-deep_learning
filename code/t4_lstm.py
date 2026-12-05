@@ -1,22 +1,18 @@
+from copy import deepcopy
+
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
-import numpy as np
-import pandas as pd
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
-
-
+from torch.utils.data import Dataset
 import matplotlib.pyplot as plt
+
 
 class FitbitTimeSeriesDataset(Dataset):
     def __init__(self, data, sequence_length=24):
         self.data = data
         self.sequence_length = sequence_length
-            
+
     def __len__(self):
-        return len(self.data) 
+        return len(self.data)
 
     @property
     def features(self):
@@ -32,7 +28,7 @@ class FitbitTimeSeriesDataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.data.iloc[idx]
-        
+
         # Extract features for each time step
         sequence = []
         for i in range(self.sequence_length):
@@ -43,16 +39,17 @@ class FitbitTimeSeriesDataset(Dataset):
                 row[f'mean_t{i}']
             ]
             sequence.append(features)
-        
+
         # Target is the next heart rate
         target = row['next_heart_rate']
-        
+
         return torch.FloatTensor(sequence), torch.FloatTensor([target])
+
 
 class LSTMHeartRatePredictor(nn.Module):
     """
    LSTM for heart rate prediction
-    
+
     Multi-layer LSTM for sequence processing
     Dropout for regularization
     Can predict next time step's heart rate
@@ -60,62 +57,103 @@ class LSTMHeartRatePredictor(nn.Module):
     """
     def __init__(self, input_size, hidden_size=64, num_layers=2):
         super(LSTMHeartRatePredictor, self).__init__()
-        
+
         self.hidden_size = hidden_size
         self.num_layers = num_layers
-        
-        # LSTM layer
-        # input_size: number of features in input
-        # hidden_size: number of features in hidden state
-        # num_layers: number of recurrent layers
-        # batch_first: input and output tensors are provided as (batch, seq, feature)
-        # dropout: introduces a Dropout layer on the outputs of each LSTM layer except the last layer
+
+        self.rnn = nn.LSTM(input_size, self.hidden_size, self.num_layers, batch_first=True, dropout=0.2)
+        self.fc = nn.Linear(hidden_size, 1)
+
 
     def forward(self, x, hidden=None):
-        # Input shape: (batch, seq_len, features)
-        
-        # LSTM layers
-        # lstm_out shape: (batch, seq_len, hidden_size)
-        # hidden shape: (num_layers, batch, hidden_size)
-        # cell shape: (num_layers, batch, hidden_size)
-        
-        
-        return out
+        out, hidden = self.rnn(x, hidden)
+        last_out = out[:, -1, :]
+        prediction = self.fc(last_out)
+        return prediction, hidden
 
 
+def train_and_evaluate(model, train_loader, val_loader, criterion, optimizer, num_epochs=10):
+  train_losses = []
+  val_losses = []
+  best_val_loss = float("inf")
+  best_state = deepcopy(model.state_dict())
+  for epoch in range(num_epochs):
+    model.train()
+    epoch_train_loss = 0
 
-def train_and_evaluate(model, train_loader, val_loader, criterion, optimizer, num_epochs=10, device='cuda'):
-    """Generic training function"""
-    #TODO
+    for batch_X, batch_y in train_loader:
+      optimizer.zero_grad()
+      outputs, _ = model(batch_X)
+      loss = criterion(outputs, batch_y)
+      loss.backward()
+      optimizer.step()
+      epoch_train_loss += loss.item() * batch_X.size(0)
 
-    return model, history
+    avg_train_loss = epoch_train_loss / len(train_loader.dataset)
+    train_losses.append(avg_train_loss)
+
+    # VALIDATION
+    model.eval()
+    epoch_val_loss = 0
+
+    with torch.no_grad():
+      for batch_X, batch_y in val_loader:
+        predictions, _ = model(batch_X)
+        loss = criterion(predictions, batch_y)
+        epoch_val_loss += loss.item() * batch_X.size(0)
+
+    avg_val_loss = epoch_val_loss / len(val_loader.dataset)
+    val_losses.append(avg_val_loss)
+
+    # Keep the model with the lowest validation loss.
+    if avg_val_loss < best_val_loss:
+      best_val_loss = avg_val_loss
+      best_state = deepcopy(model.state_dict())
+
+    if epoch % 10 == 0:
+        print(
+            f'Epoch [{epoch}/{num_epochs}], '
+            f'Train Loss: {avg_train_loss:.4f}, '
+            f'Val Loss: {avg_val_loss:.4f}'
+        )
+
+  history = {
+      'train_loss': train_losses,
+      'val_loss': val_losses
+  }
+
+  model.load_state_dict(best_state)
+  return model, history
+
 
 def plot_results(history, user_data, midpoint, predictions, sequence_length):
     """Plot training results and model predictions"""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(20, 6))
-  
+
     # Plot training loss
     ax1.plot(history['train_loss'], label='Train')
-    ax1.plot(history['test_loss'], label='Test')
+    ax1.plot(history['val_loss'], label='Validation')
     ax1.set_title('Loss')
     ax1.set_xlabel('Epoch')
     ax1.set_ylabel('Loss')
     ax1.legend()
-        
+
     # Plot predictions from midpoint
     ax2.plot(range(len(user_data)), user_data['next_heart_rate'], label='Actual')
     ax2.plot(range(midpoint, len(user_data)), predictions, label='Predicted')
     ax2.axvline(x=midpoint, color='r', linestyle='--', label='Prediction Start')
-    ax2.set_title(f'Heart Rate Prediction from Midpoint (User {random_user})')
+    user_id = user_data['user_id'].iloc[0]
+    ax2.set_title(f'Heart Rate Prediction from Midpoint (User {user_id})')
     ax2.set_xlabel('Time Steps')
     ax2.set_ylabel('Heart Rate')
     ax2.legend()
-    
+
     plt.tight_layout()
     plt.savefig('hr_train_loss_results.png')
     plt.show()
 
-def get_sequence(row):
+
+def get_sequence(row, sequence_length=24):
   # Extract features for each time step
   sequence = []
   for i in range(sequence_length):
@@ -126,28 +164,27 @@ def get_sequence(row):
           row[f'mean_t{i}']
       ]
       sequence.append(features)
-  
-  #print(sequence)
+
   return torch.FloatTensor(sequence)
 
 
-if __name__  == "__main__":
-  data = pd.read_csv("hr_data.csv")    
+def evaluate_model(model, test_loader):
+    """Return MSE, RMSE and MAE in the same scale as the supplied targets."""
+    model.eval()
+    predictions = []
+    targets = []
+    with torch.no_grad():
+        for batch_X, batch_y in test_loader:
+            outputs, _ = model(batch_X)
+            predictions.append(outputs)
+            targets.append(batch_y)
 
-  # Split data into train and test sets
-
-  # Create datasets and loaders
-
-  # Create model, loss criterion and optimizer
-
-  # Initialize and train model
-  
-
-  ############ VALIDATION
-  # Select a random user
-
-  # Predict from a certain point of the sequence
-
-  plot_results(history, user_data, midpoint, predictions, sequence_length)
-
-
+    predictions = torch.cat(predictions)
+    targets = torch.cat(targets)
+    mse = nn.MSELoss()(predictions, targets).item()
+    rmse = mse ** 0.5
+    mae = nn.L1Loss()(predictions, targets).item()
+    print(f"MSE: {mse:.4f}")
+    print(f"RMSE: {rmse:.4f}")
+    print(f"MAE: {mae:.4f}")
+    return {"mse": mse, "rmse": rmse, "mae": mae}

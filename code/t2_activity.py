@@ -1,16 +1,17 @@
+from copy import deepcopy
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.model_selection import train_test_split
-import os
-import argparse
 
 import matplotlib.pyplot as plt
 from sklearn.decomposition import PCA
+from sklearn.metrics import accuracy_score, f1_score
 
 
 class ActivityDataset(Dataset):
@@ -25,14 +26,24 @@ class ActivityDataset(Dataset):
         return self.X[idx], self.y[idx]
 
 class ActivityClassifier(nn.Module):
-    def __init__(self, input_size=3):
+    def __init__(self, input_size=3, num_classes=3):
         super(ActivityClassifier, self).__init__()
-        #TODO
+        self.network = nn.Sequential(
+            nn.Linear(input_size, 64),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(32, 16),
+            nn.ReLU(),
+            nn.Linear(16, num_classes)
+        )
     
     def forward(self, x):
         return self.network(x)
 
-def prepare_data(df):
+def prepare_data(df, random_state=42):
     # Extract relevant features from the DataFrame
     # We're using 'TotalSteps', 'TotalDistance', and 'VeryActiveMinutes' as our input features
     X = df[['TotalSteps', 'TotalDistance', 'VeryActiveMinutes']].values
@@ -66,102 +77,213 @@ def prepare_data(df):
     le = LabelEncoder()
     y = le.fit_transform(y)
     
-    # Split the data into training and testing sets
-    # 80% of the data will be used for training, and 20% for testing
-    # random_state is set to ensure reproducibility
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-    
-    # Return the split datasets and the LabelEncoder
-    # The LabelEncoder is returned so it can be used later to convert
-    # numerical predictions back into human-readable activity levels
-    return (X_train, X_test, y_train, y_test), le
+    return split_data(X, y, random_state=random_state), le
 
-def visualize_data(X, y, label_encoder):
-    plt.figure(figsize=(10, 8))
-    colors = ['red', 'green', 'blue']
-    
-    #TODO
-    # actually plot the data
-        
-    plt.xlabel('Total Steps')
-    plt.ylabel('Very Active Minutes')
-    plt.title('Activity Classification Visualization')
-    plt.legend()
+
+def split_data(X, y, random_state=42):
+    """Split unscaled data into stratified training, validation and test sets."""
+    X_train, X_temp, y_train, y_temp = train_test_split(
+        X, y, test_size=0.3, random_state=random_state, stratify=y
+    )
+    X_val, X_test, y_val, y_test = train_test_split(
+        X_temp, y_temp, test_size=0.5, random_state=random_state, stratify=y_temp
+    )
+    return X_train, X_val, X_test, y_train, y_val, y_test
+
+
+def prepare_multitable_classification_data(activity_df, mets_df, random_state=42):
+    """Combine daily activity and METs and prepare four activity classes."""
+    activity_df = activity_df.copy()
+    mets_df = mets_df.copy()
+
+    mets_df['ActivityMinute'] = pd.to_datetime(
+        mets_df['ActivityMinute']
+    )
+
+    mets_df['ActivityDate'] = (
+        mets_df['ActivityMinute'].dt.normalize()
+    )
+
+    activity_df['ActivityDate'] = pd.to_datetime(
+        activity_df['ActivityDate']
+    ).dt.normalize()
+
+    mets_df['METs'] = mets_df['METs'] / 10
+
+    daily_mets_df = mets_df.groupby(
+        ['Id', 'ActivityDate']
+        ).agg(
+            MeanMETs=('METs', 'mean'),
+            MaxMETs=('METs', 'max'),
+            StdMETs=('METs', 'std'),
+        ).reset_index()
+
+    merged_df = pd.merge(
+        activity_df,
+        daily_mets_df,
+        on=['Id', 'ActivityDate'],
+        how='inner'
+    )
+    very_active = (
+        (merged_df['VeryActiveMinutes'] > 30) | (merged_df['TotalSteps'] > 10000)
+    )
+    moderately_active = (
+        (merged_df['FairlyActiveMinutes'] > 20)
+        | ((merged_df['TotalSteps'] > 7500) & (merged_df['TotalSteps'] <= 10000))
+    )
+    sedentary = (
+            (merged_df['LightlyActiveMinutes'] < 240)
+            & (merged_df['FairlyActiveMinutes'] == 0)
+            & (merged_df['VeryActiveMinutes'] == 0)
+    )
+
+    y_names = np.select(
+            [very_active, moderately_active, sedentary],
+            ['very active', 'moderately active', 'sedentary'],
+            default='lightly active',
+    )
+
+    le = LabelEncoder()
+    le.fit(['very active', 'moderately active', 'lightly active', 'sedentary'])
+    y = le.transform(y_names)
+
+    X = merged_df[
+            [
+                    'TotalSteps', 'Calories', 'MeanMETs', 'MaxMETs', 'StdMETs',
+                    'LightlyActiveMinutes', 'FairlyActiveMinutes', 'VeryActiveMinutes',
+            ]
+    ].to_numpy()
+
+    return split_data(X, y, random_state=random_state), le
+
+
+def visualize_data(X, y, label_encoder, t=2):
+    colors = ['red', 'green', 'blue', 'orange']
+    very_active_col = 7 if t == 3 else 2
+
+    X_scaled = StandardScaler().fit_transform(X)
+    X_pca = PCA(n_components=2).fit_transform(X_scaled)
+
+    fig, ax = plt.subplots(figsize=(10, 8))
+    fig_pca, ax_pca = plt.subplots(figsize=(10, 8))
+
+    for class_id, class_name in enumerate(label_encoder.classes_):
+        mask = y == class_id
+        color = colors[class_id]
+
+        ax.scatter(
+                X[mask, 0], X[mask, very_active_col],
+                color=color, label=class_name, alpha=0.6,
+        )
+        ax_pca.scatter(
+                X_pca[mask, 0], X_pca[mask, 1],
+                color=color, label=class_name, alpha=0.6,
+        )
+
+    ax.set_xlabel('Total Steps')
+    ax.set_ylabel('Very Active Minutes')
+    ax.set_title('Activity Classification Visualization')
+    ax.legend()
+
+    ax_pca.set_xlabel('First Principal Component')
+    ax_pca.set_ylabel('Second Principal Component')
+    ax_pca.set_title('Activity Classification Visualization (PCA)')
+    ax_pca.legend()
+
+    fig.savefig(f'activity_visualization-task{t}.png', bbox_inches='tight')
+    fig_pca.savefig(f'activity_visualization_pca-task{t}.png', bbox_inches='tight')
+
     plt.show()
 
-    # PCA visualization
-    #TODO
-    
-    plt.xlabel('First Principal Component')
-    plt.ylabel('Second Principal Component')
-    plt.title('Activity Classification Visualization (PCA)')
-    plt.legend()
-    plt.show()
 
-    plt.savefig('activity_visualization.png')
-    plt.close()
-
-    plt.savefig('activity_visualization_pca.png')
-    plt.close()
-    
-
-def train_model(train_loader, val_loader, device='cuda' if torch.cuda.is_available() else 'cpu'):
-    model = ActivityClassifier().to(device)
+def train_model(train_loader, val_loader, epochs=100, learning_rate=0.001,
+                input_size=3, num_classes=3, t=2):
+    model = ActivityClassifier(input_size=input_size, num_classes=num_classes)
     criterion = nn.CrossEntropyLoss()
-    optimizer = optim.Adam(model.parameters(), lr=0.001)
-    
-    epochs = 100
-    best_val_acc = 0
-    
-    #TODO
+    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
+
+    train_losses = []
+    val_losses = []
+    best_val_loss = float("inf")
+    best_state = deepcopy(model.state_dict())
+
+    for epoch in range(epochs):
+        model.train()
+        epoch_train_loss = 0
+
+        for batch_X, batch_y in train_loader:
+            outputs = model(batch_X)
+            loss = criterion(outputs, batch_y)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            epoch_train_loss += loss.item() * batch_X.size(0)
+
+        avg_train_loss = epoch_train_loss / len(train_loader.dataset)
+        train_losses.append(avg_train_loss)
+
+        model.eval()
+        epoch_val_loss = 0
+        with torch.no_grad():
+            for batch_X, batch_y in val_loader:
+                val_predictions = model(batch_X)
+                val_loss = criterion(val_predictions, batch_y)
+                epoch_val_loss += val_loss.item() * batch_X.size(0)
+
+        avg_val_loss = epoch_val_loss / len(val_loader.dataset)
+        val_losses.append(avg_val_loss)
+
+        # Keep the model with the lowest validation cross entropy.
+        if avg_val_loss < best_val_loss:
+            best_val_loss = avg_val_loss
+            best_state = deepcopy(model.state_dict())
+
+        if epoch % 10 == 0:
+            print(
+                f'Epoch [{epoch}/{epochs}], '
+                f'Train Loss: {avg_train_loss:.4f}, Val Loss: {avg_val_loss:.4f}'
+            )
+
+    # Restore the best validation state before final evaluation.
+    model.load_state_dict(best_state)
+
+    plt.figure(figsize=(10, 5))
+    plt.plot(train_losses, label='Training Loss')
+    plt.plot(val_losses, label='Validation Loss')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.title('Training and Validation Loss')
+    plt.legend()
+    plt.savefig(f'loss_plot-task{t}.png')
+    plt.show()
+
     return model
 
-def predict_activity(model, features, scaler, label_encoder, device='cuda' if torch.cuda.is_available() else 'cpu'):
+
+def predict_activity(model, features, scaler, label_encoder):
     model.eval()
     scaled_features = scaler.transform(features)
     with torch.no_grad():
-        inputs = torch.FloatTensor(scaled_features).to(device)
+        inputs = torch.FloatTensor(scaled_features)
         outputs = model(inputs)
         _, predicted = outputs.max(1)
-        return label_encoder.inverse_transform(predicted.cpu().numpy())
+        return label_encoder.inverse_transform(predicted.numpy())
 
 
-if __name__ == "__main__":
+def evaluate_model(model, X_test, y_test):
+    """Evaluate classification on scaled test tensors."""
+    model.eval()
+    with torch.no_grad():
+        predictions = model(X_test)
+        predicted_classes = predictions.argmax(dim=1)
+        y_true = y_test.numpy()
+        y_pred = predicted_classes.numpy()
 
-  # Set up argument parser
-  parser = argparse.ArgumentParser(description='Train and evaluate a sleep prediction model')
-  parser.add_argument('--datadir', type=str, default='../archive/clean', help='Directory containing the data files')
-  parser.add_argument('--epochs', type=int, default=300, help='Number of training epochs')
-  parser.add_argument('--batch_size', type=int, default=32, help='Size of mini-batches for training')
-  parser.add_argument('--learning_rate', type=float, default=0.001, help='Learning rate for the optimizer')
-  parser.add_argument('--test_size', type=float, default=0.2, help='Proportion of data to use for testing')
-  parser.add_argument('--random_state', type=int, default=42, help='Random state for reproducibility')
-  args = parser.parse_args()
-
-# Load your data
-  activity_df = pd.read_csv(os.path.join(args.datadir, 'dailyActivity_merged.csv'))
-  # Prepare data
-  (X_train, X_test, y_train, y_test), label_encoder = prepare_data(activity_df)
-
-    # Visualize data
-  visualize_data(X_train, y_train, label_encoder)
-
-  # Scale features
-  scaler = StandardScaler()
-  X_train_scaled = scaler.fit_transform(X_train)
-  X_test_scaled = scaler.transform(X_test)
-
-  # Create data loaders
-  train_dataset = ActivityDataset(X_train_scaled, y_train)
-  val_dataset = ActivityDataset(X_test_scaled, y_test)
-  train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
-  val_loader = DataLoader(val_dataset, batch_size=32)
-
-  # Train model
-  model = train_model(train_loader, val_loader)
-
-  # Make predictions
-  new_data = np.array([[10000, 8.0, 45]])  # steps, distance, active_time
-  predicted_activity = predict_activity(model, new_data, scaler, label_encoder)
-  print(f"Predicted activity level: {predicted_activity[0]}")
-  
+    accuracy = accuracy_score(y_true, y_pred)
+    f1 = f1_score(
+        y_true, y_pred, labels=np.arange(predictions.shape[1]),
+        average='macro', zero_division=0
+    )
+    print(f"Accuracy: {accuracy * 100:.2f}%")
+    print(f"F1-Score: {f1:.4f}")
+    return accuracy, f1

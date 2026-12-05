@@ -109,6 +109,7 @@ class FitbitDataPreprocessor:
         # Create activity level labels
         daily_df['ActivityLevel'] = pd.cut(daily_df['TotalSteps'],
                                          bins=[0, 5000, 10000, float('inf')],
+                                         include_lowest=True,
                                          labels=[0, 1, 2])  # Sedentary, Moderate, Very Active
         
         features = ['TotalSteps', 'TotalDistance', 'VeryActiveDistance',
@@ -119,25 +120,27 @@ class FitbitDataPreprocessor:
         X = daily_df[features]
         y = daily_df['ActivityLevel']
         
-        # Scale features
-        self.scalers['classification'] = StandardScaler()
-        X_scaled = self.scalers['classification'].fit_transform(X)
-        
-        classification_df = pd.DataFrame(X_scaled, columns=features)
+        # Keep raw features; scaling is fitted within each training fold.
+        classification_df = X.copy()
         classification_df['ActivityLevel'] = y
 
-        return X_scaled, y, classification_df
-    
+        return X.to_numpy(), y, classification_df
+
     def prepare_heart_rate_prediction_data(self, merged_hourly, sequence_length=24):
         """Prepare data for heart rate prediction"""
         features = ['StepTotal', 'Calories', 'TotalIntensity', 'mean']
+        merged_hourly = merged_hourly.copy()
+        merged_hourly['ActivityHour'] = pd.to_datetime(merged_hourly['ActivityHour'])
+        merged_hourly = merged_hourly.sort_values(['Id', 'ActivityHour'])
         
         X = []
         y = []
         data = []
         
         for user_id in merged_hourly['Id'].unique():
-            user_data = merged_hourly[merged_hourly['Id'] == user_id][features]
+            user_rows = merged_hourly[merged_hourly['Id'] == user_id]
+            user_data = user_rows[features]
+            times = user_rows['ActivityHour'].reset_index(drop=True)
             
             if len(user_data) >= sequence_length + 1:
                 # Scale user data
@@ -146,12 +149,19 @@ class FitbitDataPreprocessor:
                 
                 # Create sequences
                 for i in range(len(user_data_scaled) - sequence_length):
+                    # Require consecutive hours, including the prediction target.
+                    window_times = times.iloc[i:i+sequence_length+1]
+                    if not window_times.diff().iloc[1:].eq(pd.Timedelta(hours=1)).all():
+                        continue
+                    if user_data.iloc[i:i+sequence_length+1].isna().any().any():
+                        continue
                     sequence = user_data_scaled[i:i+sequence_length]
                     next_hr = user_data_scaled[i+sequence_length, -1]  # Predict next heart rate
                     X.append(sequence); y.append(next_hr)
                     row = {f'{feat}_t{t}': sequence[t, j] for t in range(sequence_length) for j, feat in enumerate(features)}
                     row['next_heart_rate'] = next_hr
                     row['user_id'] = user_id
+                    row['target_time'] = times.iloc[i+sequence_length]
                     data.append(row)
 
         return np.array(X), np.array(y), pd.DataFrame(data)        

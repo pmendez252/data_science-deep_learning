@@ -3,15 +3,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 import numpy as np
-import pandas as pd
-from sklearn.model_selection import train_test_split
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import confusion_matrix, classification_report
 from copy import deepcopy
-from pathlib import Path
 
 class FitbitDailyDataset(Dataset):
 	"""Dataset for daily Fitbit activity data"""
@@ -52,7 +49,7 @@ class FitbitDailyDataset(Dataset):
 
 		# Energy: 1 feature, padded to length 5
 		energy = np.pad(
-			features[:, 9],
+			features[:, 9:10],
 			pad_width=((0, 0), (0, 4)),
 			mode="constant",
 			constant_values=0
@@ -170,11 +167,11 @@ def evaluate(model, loader):
 
 	return results
 
-def train(X, y, num_epochs=20, n_splits=5, random_seed=42):
+def train(X, y, num_epochs=20, n_splits=5, random_seed=42,
+          batch_size=32, learning_rate=0.001):
 	folds = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_seed)
 
-	best_f1 = -1
-	best_state = None
+	best_epochs = []
 	histories = []
 	accuracies = []
 	f1_scores = []
@@ -184,22 +181,29 @@ def train(X, y, num_epochs=20, n_splits=5, random_seed=42):
 		print(f"\n--- Fold {fold}/{n_splits} ---")
 		torch.manual_seed(random_seed + fold)
 
+		scaler = StandardScaler()
+		X_fold_train = scaler.fit_transform(X[train_idx])
+		X_fold_val = scaler.transform(X[val_idx])
+
 		train_loader = DataLoader(
-			FitbitDailyDataset(X[train_idx], y.iloc[train_idx]),
-			batch_size=32,
+			FitbitDailyDataset(X_fold_train, y.iloc[train_idx]),
+			batch_size=batch_size,
 			shuffle=True
 		)
 		val_loader = DataLoader(
-			FitbitDailyDataset(X[val_idx], y.iloc[val_idx]),
-			batch_size=32,
+			FitbitDailyDataset(X_fold_val, y.iloc[val_idx]),
+			batch_size=batch_size,
 			shuffle=False
 		)
 
 		model = Conv1DActivityClassifier()
-		optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+		optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 		criterion = nn.NLLLoss()
 
 		history = {"train_loss": [], "val_loss": [], "val_acc": []}
+		best_val_loss = float("inf")
+		best_state = None
+		best_epoch = 1
 
 		for epoch in range(num_epochs):
 			model.train()
@@ -221,6 +225,11 @@ def train(X, y, num_epochs=20, n_splits=5, random_seed=42):
 			history["val_loss"].append(validation["loss"])
 			history["val_acc"].append(validation["accuracy"])
 
+			if validation["loss"] < best_val_loss:
+				best_val_loss = validation["loss"]
+				best_state = deepcopy(model.state_dict())
+				best_epoch = epoch + 1
+
 			print(
 				f"Epoch {epoch + 1}/{num_epochs} | "
 				f"Train loss: {train_loss:.4f} | "
@@ -228,14 +237,13 @@ def train(X, y, num_epochs=20, n_splits=5, random_seed=42):
 				f"Val accuracy: {validation['accuracy']:.2f}%"
 			)
 
+		model.load_state_dict(best_state)
+		validation = evaluate(model, val_loader)
+		best_epochs.append(best_epoch)
 		histories.append(history)
 		accuracies.append(validation["accuracy"])
 		f1_scores.append(validation["f1"])
 		conf_matrix += validation["conf_matrix"]
-
-		if validation["f1"] > best_f1:
-			best_f1 = validation["f1"]
-			best_state = deepcopy(model.cpu().state_dict())
 
 	# Average curves across folds
 	history = {
@@ -248,11 +256,30 @@ def train(X, y, num_epochs=20, n_splits=5, random_seed=42):
 		f"F1 macro: {np.mean(f1_scores):.4f} ± {np.std(f1_scores):.4f}"
 	)
 
-	# Recover the model with the best validation F1
+	# Train a new model on all development data for the median best epoch count.
+	final_epochs = int(np.median(best_epochs))
+	scaler = StandardScaler()
+	X_scaled = scaler.fit_transform(X)
+	loader = DataLoader(
+		FitbitDailyDataset(X_scaled, y), batch_size=batch_size, shuffle=True
+	)
+	torch.manual_seed(random_seed)
 	model = Conv1DActivityClassifier()
-	model.load_state_dict(best_state)
+	optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+	criterion = nn.NLLLoss()
+	print(f"\nFinal training: {final_epochs} epochs on all development data")
+	for epoch in range(final_epochs):
+		model.train()
+		for features, targets in loader:
+			optimizer.zero_grad()
+			loss = criterion(model(features), targets)
+			loss.backward()
+			optimizer.step()
 
-	return model, history, conf_matrix, class_report
+	history["best_epochs"] = best_epochs
+	history["final_epochs"] = final_epochs
+	return model, scaler, history, conf_matrix, class_report
+	
 
 def plot_results(history, conf_matrix):
 	"""Plot training results and confusion matrix"""
@@ -281,55 +308,3 @@ def plot_results(history, conf_matrix):
 	plt.tight_layout()
 	plt.savefig('activity_train_loss_results.png')
 	plt.show()
-
-def main():
-
-	random_seed = 42
-	torch.manual_seed(random_seed)
-
-	data_path = Path(__file__).resolve().parent.parent / "classification_data.csv"
-	
-	data_df = pd.read_csv(data_path)
-
-	# Remove nan
-	data_df = data_df.dropna()
-
-	# Split into train and test
-	X = data_df.drop(columns=["ActivityLevel"]).to_numpy()
-	y = data_df["ActivityLevel"]
-
-	X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=random_seed, stratify=y)
-	
-	model, history, conf_matrix, class_report = train(X_train, y_train)
-
-	print("\nCross-validation results:")
-	print(class_report)
-	plot_results(history, conf_matrix)
-
-	test_loader = DataLoader(FitbitDailyDataset(X_test, y_test), batch_size=32, shuffle=False)
-
-	results = evaluate(model, test_loader)
-
-	print("\n--- Final test ---")
-	print(f"Loss: {results['loss']:.4f}")
-	print(pd.DataFrame(results["report"]).T.round(3))
-	print("\nConfusion matrix:")
-	print(results["conf_matrix"])
-
-	plt.figure(figsize=(6, 5))
-	sns.heatmap(
-		results["conf_matrix"],
-		annot=True,
-		fmt="d",
-		xticklabels=["Sedentary", "Moderate", "Very Active"],
-		yticklabels=["Sedentary", "Moderate", "Very Active"]
-	)
-	plt.title("Test Confusion Matrix")
-	plt.xlabel("Predicted")
-	plt.ylabel("True")
-	plt.tight_layout()
-	plt.savefig("test_confusion_matrix.png")
-	plt.show()
-
-if __name__ == "__main__":
-	main()
