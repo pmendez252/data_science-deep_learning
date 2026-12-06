@@ -1,4 +1,5 @@
 from copy import deepcopy
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -126,7 +127,7 @@ def train_and_evaluate(model, train_loader, val_loader, criterion, optimizer, nu
   return model, history
 
 
-def plot_results(history, user_data, midpoint, predictions, sequence_length):
+def plot_results(history, user_data, midpoint, predictions, sequence_length, output_dir="."):
     """Plot training results and model predictions"""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(20, 6))
 
@@ -135,7 +136,7 @@ def plot_results(history, user_data, midpoint, predictions, sequence_length):
     ax1.plot(history['val_loss'], label='Validation')
     ax1.set_title('Loss')
     ax1.set_xlabel('Epoch')
-    ax1.set_ylabel('Loss')
+    ax1.set_ylabel('MSE (standardized)')
     ax1.legend()
 
     # Plot predictions from midpoint
@@ -145,12 +146,15 @@ def plot_results(history, user_data, midpoint, predictions, sequence_length):
     user_id = user_data['user_id'].iloc[0]
     ax2.set_title(f'Heart Rate Prediction from Midpoint (User {user_id})')
     ax2.set_xlabel('Time Steps')
-    ax2.set_ylabel('Heart Rate')
+    ax2.set_ylabel('Heart Rate (bpm)')
     ax2.legend()
 
     plt.tight_layout()
-    plt.savefig('hr_train_loss_results.png')
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    plt.savefig(output_dir / 'hr_train_loss_results.png')
     plt.show()
+    plt.close(fig)
 
 
 def get_sequence(row, sequence_length=24):
@@ -168,8 +172,8 @@ def get_sequence(row, sequence_length=24):
   return torch.FloatTensor(sequence)
 
 
-def evaluate_model(model, test_loader):
-    """Return MSE, RMSE and MAE in the same scale as the supplied targets."""
+def evaluate_model(model, test_loader, scaler=None):
+    """Evaluate test predictions, restoring bpm when a training scaler is supplied."""
     model.eval()
     predictions = []
     targets = []
@@ -181,10 +185,14 @@ def evaluate_model(model, test_loader):
 
     predictions = torch.cat(predictions)
     targets = torch.cat(targets)
+    if scaler is not None:
+        predictions = predictions * scaler.scale_[-1] + scaler.mean_[-1]
+        targets = targets * scaler.scale_[-1] + scaler.mean_[-1]
     mse = nn.MSELoss()(predictions, targets).item()
     rmse = mse ** 0.5
     mae = nn.L1Loss()(predictions, targets).item()
     print(f"MSE: {mse:.4f}")
     print(f"RMSE: {rmse:.4f}")
     print(f"MAE: {mae:.4f}")
-    return {"mse": mse, "rmse": rmse, "mae": mae}
+    return {"mse": mse, "rmse": rmse, "mae": mae,
+            "predictions": predictions.numpy().ravel(), "targets": targets.numpy().ravel()}

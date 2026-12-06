@@ -21,7 +21,7 @@ class FitbitDataPreprocessor:
     def load_heart_rate(self, path):
         """Load and preprocess heart rate data"""
         heart = pd.read_csv(f"{path}/full_heartrate_seconds_merged.csv")
-        heart['Time'] = pd.to_datetime(heart['Time'])
+        heart['Time'] = pd.to_datetime(heart['Time'], format='%m/%d/%Y %I:%M:%S %p')
         # Resample to hourly averages to reduce data size
         heart = heart.groupby(['Id', pd.Grouper(key='Time', freq='h')])['Value'].agg(['mean', 'std']).reset_index()
         return heart
@@ -67,7 +67,7 @@ class FitbitDataPreprocessor:
         
         # Convert time columns
         for df in [hourly_steps, hourly_calories, hourly_intensities]:
-            df['ActivityHour'] = pd.to_datetime(df['ActivityHour'])
+            df['ActivityHour'] = pd.to_datetime(df['ActivityHour'], format='%m/%d/%Y %I:%M:%S %p')
         
         # Merge all hourly data
         hourly = pd.merge(hourly_steps, hourly_calories, on=['Id', 'ActivityHour'])
@@ -127,45 +127,77 @@ class FitbitDataPreprocessor:
         return X.to_numpy(), y, classification_df
 
     def prepare_heart_rate_prediction_data(self, merged_hourly, sequence_length=24):
-        """Prepare data for heart rate prediction"""
+        """Build consecutive hourly windows without fitting any scalers."""
         features = ['StepTotal', 'Calories', 'TotalIntensity', 'mean']
         merged_hourly = merged_hourly.copy()
         merged_hourly['ActivityHour'] = pd.to_datetime(merged_hourly['ActivityHour'])
         merged_hourly = merged_hourly.sort_values(['Id', 'ActivityHour'])
-        
-        X = []
-        y = []
-        data = []
-        
-        for user_id in merged_hourly['Id'].unique():
-            user_rows = merged_hourly[merged_hourly['Id'] == user_id]
-            user_data = user_rows[features]
-            times = user_rows['ActivityHour'].reset_index(drop=True)
-            
-            if len(user_data) >= sequence_length + 1:
-                # Scale user data
-                scaler = StandardScaler()
-                user_data_scaled = scaler.fit_transform(user_data)
-                
-                # Create sequences
-                for i in range(len(user_data_scaled) - sequence_length):
-                    # Require consecutive hours, including the prediction target.
-                    window_times = times.iloc[i:i+sequence_length+1]
-                    if not window_times.diff().iloc[1:].eq(pd.Timedelta(hours=1)).all():
-                        continue
-                    if user_data.iloc[i:i+sequence_length+1].isna().any().any():
-                        continue
-                    sequence = user_data_scaled[i:i+sequence_length]
-                    next_hr = user_data_scaled[i+sequence_length, -1]  # Predict next heart rate
-                    X.append(sequence); y.append(next_hr)
-                    row = {f'{feat}_t{t}': sequence[t, j] for t in range(sequence_length) for j, feat in enumerate(features)}
-                    row['next_heart_rate'] = next_hr
-                    row['user_id'] = user_id
-                    row['target_time'] = times.iloc[i+sequence_length]
-                    data.append(row)
+        X, y, data = [], [], []
 
-        return np.array(X), np.array(y), pd.DataFrame(data)        
-    
+        for user_id, user_rows in merged_hourly.groupby('Id'):
+            values = user_rows[features].to_numpy()
+            times = user_rows['ActivityHour'].reset_index(drop=True)
+            for i in range(len(values) - sequence_length):
+                window_times = times.iloc[i:i + sequence_length + 1]
+                if not window_times.diff().iloc[1:].eq(pd.Timedelta(hours=1)).all():
+                    continue
+                if not np.isfinite(values[i:i + sequence_length + 1]).all():
+                    continue
+                sequence = values[i:i + sequence_length]
+                next_hr = values[i + sequence_length, -1]
+                X.append(sequence)
+                y.append(next_hr)
+                row = {
+                    f'{feat}_t{t}': sequence[t, j]
+                    for t in range(sequence_length) for j, feat in enumerate(features)
+                }
+                row['next_heart_rate'] = next_hr
+                row['user_id'] = user_id
+                row['target_time'] = times.iloc[i + sequence_length]
+                data.append(row)
+
+        return np.array(X), np.array(y), pd.DataFrame(data)
+
+    def prepare_lstm_data(self, merged_hourly, sequence_length=24):
+        """Split each user's hours 70/15/15 before building and scaling windows."""
+        features = ['StepTotal', 'Calories', 'TotalIntensity', 'mean']
+        hourly = merged_hourly.copy()
+        hourly['ActivityHour'] = pd.to_datetime(hourly['ActivityHour'])
+        hourly = hourly.sort_values(['Id', 'ActivityHour'])
+        hourly = hourly.drop_duplicates(['Id', 'ActivityHour'])
+        parts = [[], [], []]
+        for _, user_data in hourly.groupby('Id'):
+            train_end = int(len(user_data) * 0.7)
+            val_end = int(len(user_data) * 0.85)
+            for destination, chunk in zip(parts, [
+                user_data.iloc[:train_end],
+                user_data.iloc[train_end:val_end],
+                user_data.iloc[val_end:],
+            ]):
+                destination.append(chunk)
+
+        train_hours, val_hours, test_hours = [pd.concat(part) for part in parts]
+        scaler = StandardScaler()
+        scaler.fit(train_hours[features].replace([np.inf, -np.inf], np.nan).dropna())
+        self.scalers['heart_rate'] = scaler
+
+        datasets = []
+        for hours in [train_hours, val_hours, test_hours]:
+            _, _, frame = self.prepare_heart_rate_prediction_data(hours, sequence_length)
+            if frame.empty:
+                raise ValueError('No consecutive windows in a partition. Check sequence length and coverage.')
+            for t in range(sequence_length):
+                columns = [f'{feat}_t{t}' for feat in features]
+                frame[columns] = (
+                    frame[columns].to_numpy() - scaler.mean_
+                ) / scaler.scale_
+            frame['next_heart_rate'] = (
+                frame['next_heart_rate'] - scaler.mean_[-1]
+            ) / scaler.scale_[-1]
+            datasets.append(frame.reset_index(drop=True))
+
+        return *datasets, scaler
+
     def process_all_data(self, data_path):
         """Process all data and prepare for both tasks"""
         # Load all data
